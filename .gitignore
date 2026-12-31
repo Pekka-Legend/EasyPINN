@@ -1,0 +1,32 @@
+
+# Python environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyInstaller output
+build/
+dist/
+
+# Installer output
+installer/
+
+# Compiled executables
+*.exe
+*.dll
+*.o
+*.obj
+
+# IDE and editor files
+.vs/
+.idea/
+
+# Temporary and generated files
+*.tmp
+*.log
+.DS_Store

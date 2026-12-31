@@ -1,0 +1,22 @@
+{
+    "configurations": [
+        {
+            "name": "Win32",
+            "includePath": [
+                "${workspaceFolder}/**",
+                "${workspaceFolder}/include",
+                "C:/raylib/raylib/src"
+            ],
+            "defines": [
+                "NDEBUG",
+                "EIGEN_NO_DEBUG",
+                "EIGEN_DONT_PARALLELIZE"
+            ],
+            "compilerPath": "C:/raylib/w64devkit/bin/g++.exe",
+            "cStandard": "c11",
+            "cppStandard": "c++20",
+            "intelliSenseMode": "windows-gcc-x64"
+        }
+    ],
+    "version": 4
+}

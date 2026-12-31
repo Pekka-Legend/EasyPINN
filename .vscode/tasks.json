@@ -1,0 +1,38 @@
+
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "type": "shell",
+            "label": "Build PINN (Release)",
+            "command": "C:/raylib/w64devkit/bin/g++.exe",
+            "args": [
+                "-Wall",
+                "-std=c++20",
+                "-I${workspaceFolder}/include",
+                "-O3",
+                "-fno-math-errno",
+                "-fno-trapping-math",
+                "-ffp-contract=fast",
+                "-DNDEBUG",
+                "-DEIGEN_NO_DEBUG",
+                "-DEIGEN_DONT_PARALLELIZE",
+                "-static-libgcc",
+                "-static-libstdc++",
+                "${workspaceFolder}/main.cpp",
+                "-o",
+                "${workspaceFolder}/engine.exe"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [
+                "$gcc"
+            ],
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            }
+        }
+    ]
+}
