@@ -25,7 +25,7 @@ import numpy as np
 import pyvista as pv
 from pyvistaqt import QtInteractor
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 def get_engine_path():
     if getattr(sys, "frozen", False):
