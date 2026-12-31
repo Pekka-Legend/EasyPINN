@@ -6,8 +6,10 @@ import os
 import tempfile
 import time
 from pathlib import Path
+import hashlib
 
-from PySide6.QtCore import QProcess, Qt, QTimer, QObject, QSizeF, QRectF, QPointF
+from PySide6.QtCore import QProcess, Qt, QTimer, QObject, QSizeF, QRectF, QPointF, QUrl
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 from PySide6.QtGui import (QAction, QKeySequence, QPainter, QFont, QColor, QTextCharFormat, QTextCursor, QTextFormat, QPyTextObject, QFontMetricsF, QPen, QIcon)
 from PySide6.QtWidgets import (
     QMainWindow, QApplication, QWidget, QPushButton, QVBoxLayout, QLabel,
@@ -1458,6 +1460,150 @@ class MainWindow(QMainWindow):
         self.visualizationSelector.setEnabled(False)
 
         self.showPhysicsFile()
+
+        self.updateManager = QNetworkAccessManager(self)
+        self.updateManager.finished.connect(self._handleUpdateCheck)
+
+        self.downloadManager = QNetworkAccessManager(self)
+        self.downloadManager.finished.connect(self._handleInstallerDownload)
+
+        self.pendingInstallerDigest = None
+
+        QTimer.singleShot(1500, self.checkForUpdates)
+
+    def checkForUpdates(self):
+        url = QUrl(
+            "https://api.github.com/repos/Pekka-Legend/EasyPINN/releases/latest"
+        )
+
+        request = QNetworkRequest(url)
+        request.setRawHeader(b"Accept", b"application/vnd.github+json")
+        request.setRawHeader(b"User-Agent", b"EasyPINN")
+
+        self.updateManager.get(request)
+
+
+    def _handleUpdateCheck(self, reply):
+        try:
+            if reply.error() != QNetworkReply.NetworkError.NoError:
+                return
+
+            release = json.loads(bytes(reply.readAll()).decode("utf-8"))
+
+            latest_tag = release.get("tag_name", "")
+            latest_version = (
+                latest_tag[1:] if latest_tag.startswith("v") else latest_tag
+            )
+
+            current = tuple(int(part) for part in APP_VERSION.split("."))
+            latest = tuple(int(part) for part in latest_version.split("."))
+
+            if latest <= current:
+                return
+
+            installer = next(
+                (
+                    asset for asset in release.get("assets", [])
+                    if asset.get("name") == "EasyPINN-Setup.exe"
+                ),
+                None
+            )
+
+            if installer is None:
+                QMessageBox.warning(
+                    self,
+                    "Update Unavailable",
+                    "A newer version exists, but its installer could not be found."
+                )
+                return
+
+            digest = installer.get("digest", "")
+
+            if not digest.startswith("sha256:"):
+                QMessageBox.warning(
+                    self,
+                    "Update Unavailable",
+                    "The installer does not have a valid SHA-256 checksum. "
+                    "For safety, automatic installation has been disabled."
+                )
+                return
+
+            download_url = installer.get("browser_download_url", "")
+
+            if not download_url.startswith("https://"):
+                return
+
+            answer = QMessageBox.question(
+                self,
+                "Update Available",
+                f"EasyPINN {latest_version} is available!\n\n"
+                f"You are currently using version {APP_VERSION}.\n\n"
+                "Would you like to download and install the update?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes
+            )
+
+            if answer == QMessageBox.StandardButton.Yes:
+                self.pendingInstallerDigest = digest.split(":", 1)[1].lower()
+
+                request = QNetworkRequest(QUrl(download_url))
+                self.downloadManager.get(request)
+
+        except Exception:
+            pass
+
+        finally:
+            reply.deleteLater()
+
+    def _handleInstallerDownload(self, reply):
+        try:
+            if reply.error() != QNetworkReply.NetworkError.NoError:
+                QMessageBox.warning(
+                    self,
+                    "Download Failed",
+                    "EasyPINN could not download the update. "
+                    "You can try again later."
+                )
+                return
+
+            installer_data = bytes(reply.readAll())
+
+            actual_digest = hashlib.sha256(installer_data).hexdigest()
+
+            if actual_digest != self.pendingInstallerDigest:
+                QMessageBox.critical(
+                    self,
+                    "Security Check Failed",
+                    "The downloaded installer failed its checksum verification. "
+                    "It will not be executed."
+                )
+                return
+
+            installer_path = Path(tempfile.gettempdir()) / "EasyPINN-Setup.exe"
+            installer_path.write_bytes(installer_data)
+
+            started = QProcess.startDetached(str(installer_path), [])
+
+            if started:
+                QApplication.quit()
+            else:
+                QMessageBox.warning(
+                    self,
+                    "Installation Failed",
+                    "The installer downloaded successfully, but Windows "
+                    "could not start it."
+                )
+
+        except Exception as e:
+            QMessageBox.warning(
+                self,
+                "Update Error",
+                f"Something went wrong while installing the update:\n{e}"
+            )
+
+        finally:
+            self.pendingInstallerDigest = None
+            reply.deleteLater()
 
     def onEditorTextChanged(self):
         self.isModified = True
