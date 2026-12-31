@@ -376,24 +376,24 @@ SYNTAX_SECTIONS: list[SyntaxSectionDoc] = [
                 ),
             ),
             SyntaxRule(
-                subtitle="Fixed Collocation & RAD/RAR Adaptive Sampling",
-                description="Controls whether collocation points stay fixed pre-RAR and how RAD/RAR resamples",
+                subtitle="Fixed Collocation & RAD Adaptive Sampling",
+                description="Controls whether collocation points stay fixed pre-RAD and how RAD resamples",
                 example_code=(
                     "Fixed_Collocation = 1\n"
                     "RAD_Start_Fraction = 0.5\n"
-                    "RAR_Interval = 10\n"
-                    "RAR_Candidate_Multiplier = 8\n"
-                    "RAR_Min_Candidates = 4096"
+                    "RAD_Interval = 10\n"
+                    "RAD_Candidate_Multiplier = 8\n"
+                    "RAD_Min_Candidates = 4096"
                 ),
                 notes=(
-                    "Fixed_Collocation: bool, default 1 (holds collocation batch fixed before RAR starts; 0 resamples "
+                    "Fixed_Collocation: bool, default 1 (holds collocation batch fixed before RAD starts; 0 resamples "
                     "uniformly every non-warmup epoch).\n"
-                    "RAD_Start_Fraction: float, default 0.5, clamped [0.0, 1.0]. 0.0 disables RAR/RAD (cosine LR "
-                    "decay still starts at 0.5 * Epochs). With data batches, start is max(rarStart, warmupEpochs + 1).\n"
-                    "RAR_Interval: integer, default 10, clamped >= 1 (epochs between post-start resamples).\n"
-                    "RAR weighting computes combined residual sqrt(sum(w_k * r_k^2)), assigns weight "
+                    "RAD_Start_Fraction: float, default 0.5, clamped [0.0, 1.0]. 0.0 disables RAD (cosine LR "
+                    "decay still starts at 0.5 * Epochs). With data batches, start is max(radStart, warmupEpochs + 1).\n"
+                    "RAD_Interval: integer, default 10, clamped >= 1 (epochs between post-start resamples).\n"
+                    "RAD weighting computes combined residual sqrt(sum(w_k * r_k^2)), assigns weight "
                     "(r / max(mean, 1e-12))^1.5 + 1.0, and draws Points_Per_Batch points with replacement.\n"
-                    "RAR_Candidate_Multiplier (default 8, >= 1) and RAR_Min_Candidates (default 4096, >= 1) "
+                    "RAD_Candidate_Multiplier (default 8, >= 1) and RAD_Min_Candidates (default 4096, >= 1) "
                     "size the candidate pool (exact grid construction is implemented outside these docs, in domain.h)."
                 ),
             ),
@@ -647,9 +647,9 @@ SYNTAX_SECTIONS: list[SyntaxSectionDoc] = [
                 notes=(
                     "Stage 1 (Data Warmup, only when DATA:/CSV_DATA: present): epochs 1..round(Epochs * Data_Warmup_Fraction) "
                     "train strictly on data loss (pdeScale = 0.0) while subnetworks and trainable constants stay paused.\n"
-                    "Stage 2 (Adam + PDE Ramp + Optional RAD/RAR): pdeScale ramps linearly from 0.01 to 1.0 over "
+                    "Stage 2 (Adam + PDE Ramp + Optional RAD): pdeScale ramps linearly from 0.01 to 1.0 over "
                     "round(Epochs * PDE_Ramp_Fraction); rebalancing runs at warmupEpochs + 1 and every Rebalance_Interval; "
-                    "RAR runs from max(rarStart, warmupEpochs + 1) every RAR_Interval; cosine LR decay starts at decayStart.\n"
+                    "RAD runs from max(radStart, warmupEpochs + 1) every RAD_Interval; cosine LR decay starts at decayStart.\n"
                     "Stage 3 (L-BFGS Polish, when LBFGS_Steps > 0): locks collocation points, sets pdeScale = 1.0, "
                     "freezes loss weights (uses Data_Weight if Adaptive_Data_Weight = 0, otherwise keeps the accumulated "
                     "or checkpointed weight), and runs Armijo backtracking (c1 = 1e-4, up to 20 halvings from alpha = 1.0). "

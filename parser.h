@@ -1454,8 +1454,8 @@ void ParseNetworkVarSection(const std::vector<Token>& tokens, int& index, Proble
 			"Subnetwork_Activation_Mode", "Include_Hessian", "Include_Laplacian",
 			"LBFGS_Freeze_Constants", "LBFGS_Fresh_Uniform",
 			"Adaptive_Data_Weight", "Rebalance_Equations",
-			"RAR_Interval", "Rebalance_Interval",
-			"RAR_Candidate_Multiplier", "RAR_Min_Candidates",
+			"RAD_Interval", "Rebalance_Interval",
+			"RAD_Candidate_Multiplier", "RAD_Min_Candidates",
 			"Seed", "Eval_Grid_Points"
 		};
 		if (auto* assign = dynamic_cast<Assignment*>(statement.get()))
@@ -1577,14 +1577,14 @@ void ParseNetworkVarSection(const std::vector<Token>& tokens, int& index, Proble
 			config.adaptiveDataWeight = (GetNumericValue(environment["Adaptive_Data_Weight"]) != 0.0);
 		if (environment.find("Rebalance_Equations") != environment.end())
 			config.rebalanceEquations = (GetNumericValue(environment["Rebalance_Equations"]) != 0.0);
-		if (environment.find("RAR_Interval") != environment.end())
-			config.rarInterval = std::max(1, static_cast<int>(GetNumericValue(environment["RAR_Interval"])));
+		if (environment.find("RAD_Interval") != environment.end())
+			config.rarInterval = std::max(1, static_cast<int>(GetNumericValue(environment["RAD_Interval"])));
 		if (environment.find("Rebalance_Interval") != environment.end())
 			config.rebalanceInterval = std::max(1, static_cast<int>(GetNumericValue(environment["Rebalance_Interval"])));
-		if (environment.find("RAR_Candidate_Multiplier") != environment.end())
-			config.rarCandidateMultiplier = std::max(1, static_cast<int>(GetNumericValue(environment["RAR_Candidate_Multiplier"])));
-		if (environment.find("RAR_Min_Candidates") != environment.end())
-			config.rarMinCandidates = std::max(1, static_cast<int>(GetNumericValue(environment["RAR_Min_Candidates"])));
+		if (environment.find("RAD_Candidate_Multiplier") != environment.end())
+			config.rarCandidateMultiplier = std::max(1, static_cast<int>(GetNumericValue(environment["RAD_Candidate_Multiplier"])));
+		if (environment.find("RAD_Min_Candidates") != environment.end())
+			config.rarMinCandidates = std::max(1, static_cast<int>(GetNumericValue(environment["RAD_Min_Candidates"])));
 		if (environment.find("Seed") != environment.end())
 			config.seed = static_cast<int64_t>(std::llround(GetNumericValue(environment["Seed"])));
 		if (environment.find("Eval_Grid_Points") != environment.end())

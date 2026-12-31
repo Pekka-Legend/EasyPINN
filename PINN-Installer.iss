@@ -1,6 +1,6 @@
 
 #define MyAppName "EasyPINN"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.3"
 #define MyAppPublisher "PekkaLegend"
 
 [Setup]
@@ -15,8 +15,8 @@ UninstallDisplayIcon={app}\PINN.exe
 
 
 PrivilegesRequired=admin
-ArchitecturesAllowed=x64
-ArchitecturesInstallIn64BitMode=x64
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 
 OutputDir=installer
 OutputBaseFilename=EasyPINN-Setup
@@ -30,10 +30,11 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 
 [Files]
 Source: "dist\PINN\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "pinn.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\EasyPINN"; Filename: "{app}\PINN.exe"
-Name: "{autodesktop}\EasyPINN"; Filename: "{app}\PINN.exe"; Tasks: desktopicon
+Name: "{group}\EasyPINN"; Filename: "{app}\PINN.exe"; IconFilename: "{app}\pinn.ico"
+Name: "{autodesktop}\EasyPINN"; Filename: "{app}\PINN.exe"; IconFilename: "{app}\pinn.ico"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\PINN.exe"; Description: "Launch PINN Experiment Manager"; Flags: postinstall skipifsilent

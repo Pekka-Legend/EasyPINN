@@ -5,7 +5,7 @@
             "name": "Build & Run PINN (Release)",
             "type": "cppdbg",
             "request": "launch",
-            "program": "${workspaceFolder}/main.exe",
+            "program": "${workspaceFolder}/engine.exe",
             "args": ["test.physics"],
             "stopAtEntry": false,
             "cwd": "${workspaceFolder}",

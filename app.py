@@ -25,7 +25,7 @@ import numpy as np
 import pyvista as pv
 from pyvistaqt import QtInteractor
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.3"
 
 def get_engine_path():
     if getattr(sys, "frozen", False):
@@ -129,6 +129,10 @@ class MathText():
             "<=": "≤",
             ">=": "≥",
         }
+        self.operator_replacements = {
+            "*": "⋅",
+        }
+        self.delimiters = set(" \n()[]:,+-*/=^") | set(self.operator_replacements.values())
         self.numbers = {
             "0": 0,
             "1": 1,
@@ -143,6 +147,7 @@ class MathText():
         }
 
         self.reverse_replacements = {v: k for k, v in self.replacements.items()}
+        self.reverse_replacements.update({v: k for k, v in self.operator_replacements.items()})
         self.reverse_replacements["∇"] = "gradient"
         self.reverse_replacements["∇²"] = "laplacian"
         self.reverse_replacements["∇·"] = "divergence"
@@ -152,18 +157,17 @@ class MathText():
         token = ""
         output = ""
         prevChar = ""
-        delimiters = set(" \n()[]:,+-*/=^")
-    
+
         for char in text:
             is_deriv_d = char == "d" and prevChar in (" ", "/", "\n")
-            if char in delimiters or is_deriv_d or char in self.numbers:
+            if char in self.delimiters or is_deriv_d or char in self.numbers:
                 output += self.replacements.get(token, token)
-                output += char
+                output += self.operator_replacements.get(char, char)
                 token = ""
             else:
                 token += char
             prevChar = char
-    
+
         output += self.replacements.get(token, token)
         return output
     def convertToPlain(self, text):
@@ -180,7 +184,8 @@ DERIV_PARTIAL_PROP = QTextFormat.UserProperty + 3
 DERIV_OBJECT_TYPE = QTextFormat.UserObject + 1
 
 _IDENT_RE = r"(?:[^\W\d_]|_)\w*"
-_DERIV_RE = re.compile(rf"d(\d*)({_IDENT_RE})/d(\w+)")
+_IDENT_NG_RE = r"(?:[^\W\d_]|_)\w*?"
+_DERIV_RE = re.compile(rf"d(\d*)({_IDENT_RE})/(d\w+)")
 
 def _find_matching_paren(text: str, open_idx: int) -> int:
     depth = 0
@@ -194,14 +199,31 @@ def _find_matching_paren(text: str, open_idx: int) -> int:
     return -1
 
 
-def _split_denominator(den_raw: str):
-    """Parses 'dt2' -> [('t', '2')] and 'dxdy' -> [('x', ''), ('y', '')]."""
-    chunks = re.findall(rf"d({_IDENT_RE}?)(\d*)(?=d|$)", den_raw)
+def _split_denominator(den_raw: str, expected_order: str = ""):
+    """Parses 'dt2' -> [('t', '2')], 'dxdy' -> [('x', ''), ('y', '')], 'dx1' -> [('x1', '')]."""
+    if not expected_order:
+        chunks = re.findall(rf"d({_IDENT_RE})(?=d|$)", den_raw)
+        if chunks and "".join(f"d{v}" for v in chunks) == den_raw:
+            return [(v, "") for v in chunks]
+        return [(den_raw.lstrip("d"), "")]
+
+    # Single-variable higher-order derivative (also handles digit-suffixed vars like d2u/dx12)
+    if (
+        den_raw.startswith("d")
+        and den_raw.count("d") == 1
+        and den_raw.endswith(expected_order)
+        and len(den_raw) > 1 + len(expected_order)
+    ):
+        return [(den_raw[1 : -len(expected_order)], expected_order)]
+
+    chunks = re.findall(rf"d({_IDENT_NG_RE})(\d*)(?=d|$)", den_raw)
     if chunks and "".join(f"d{v}{o}" for v, o in chunks) == den_raw:
-        return chunks
-    m = re.match(rf"^d({_IDENT_RE}?)(\d*)$", den_raw)
+        return [(f"{v}{o}", "") if o == "1" else (v, o) for v, o in chunks]
+
+    m = re.match(rf"^d({_IDENT_NG_RE})(\d*)$", den_raw)
     if m:
-        return [(m.group(1), m.group(2))]
+        var, var_order = m.group(1), m.group(2)
+        return [(f"{var}{var_order}", "")] if var_order == "1" else [(var, var_order)]
     return [(den_raw.lstrip("d"), "")]
 
 
@@ -227,7 +249,7 @@ class DerivativeTextObject(QPyTextObject):
         num_runs.append((dep_disp, False))
 
         den_runs = []
-        for var_raw, var_order in _split_denominator(den_raw):
+        for var_raw, var_order in _split_denominator(den_raw, order):
             den_runs.append((sym, False))
             den_runs.append((self.mathText.convertToMath(var_raw), False))
             if var_order:
@@ -454,13 +476,12 @@ class MathTextEdit(QTextEdit):
         token = ""
         output = ""
         prev_char = ""
-        delimiters = set(" \n()[]:,+-*/=^")
         raw_to_disp = [0] * (len(raw_seg) + 1)
         token_start_idx = 0
 
         for idx, char in enumerate(raw_seg):
             is_deriv_d = char == "d" and prev_char in (" ", "/", "\n")
-            if char in delimiters or is_deriv_d or char in self.mathText.numbers:
+            if char in self.mathText.delimiters or is_deriv_d or char in self.mathText.numbers:
                 if token:
                     rep = self.mathText.replacements.get(token, token)
                     base = len(output)
@@ -470,7 +491,7 @@ class MathTextEdit(QTextEdit):
                     output += rep
                     token = ""
                 raw_to_disp[idx] = len(output)
-                output += char
+                output += self.mathText.operator_replacements.get(char, char)
                 token_start_idx = idx + 1
             else:
                 if not token:
@@ -596,7 +617,7 @@ class MathTextEdit(QTextEdit):
                 m = _DERIV_RE.match(text, i)
                 if m:
                     order, dep_raw, den_raw = m.group(1), m.group(2), m.group(3)
-                    den_order = sum(int(o) if o else 1 for _, o in _split_denominator(den_raw))
+                    den_order = sum(int(o) if o else 1 for _, o in _split_denominator(den_raw, order))
                     has_complete_order = bool(order) and den_order == int(order)
                     if m.end() < n or not is_live_typing or has_complete_order:
                         flush_plain(i)
@@ -1053,6 +1074,11 @@ class MainWindow(QMainWindow):
         self.csvDatasets = []
 
         self.setWindowTitle("EasyPINN")
+        self._lastAxisGridArgs = None
+        self._resizeGridTimer = QTimer(self)
+        self._resizeGridTimer.setSingleShot(True)
+        self._resizeGridTimer.setInterval(100)
+        self._resizeGridTimer.timeout.connect(self._reapplyAxisGridOnResize)
         self.resize(980, 700)
 
         self.selectedPhysicsFile = None
@@ -1339,6 +1365,80 @@ class MainWindow(QMainWindow):
         selectorLayout.addWidget(self.showStreamlinesCheckBox)
         selectorLayout.addWidget(self.resetViewButton)
 
+        # --- Dimensional slicing controls (3D->2D and 4D->3D/2D) ---
+        self._isCartesianGrid = False
+        self._gridAxes = []
+        self._gridShape = ()
+        self._sliceTableGrid = None
+        self._colBoundsCache = {}
+        self._slicePrevAxes = [0, 1]
+        self._sliceAxisValues = {}  # remembers last slider index per input axis
+
+        self.viewModeLabel = QLabel("View:")
+        self.viewModeCombo = QComboBox()
+        self.viewModeCombo.addItem("Full", "full")
+        self.viewModeCombo.setEnabled(False)
+        self.viewModeCombo.setToolTip(
+            "Slice a 3D graph down to 2D, or a 4D graph down to 3D / 2D using constant sliders"
+        )
+        self.viewModeCombo.currentIndexChanged.connect(self._onViewModeChanged)
+
+        viewModeLayout = QHBoxLayout()
+        viewModeLayout.addWidget(self.viewModeLabel)
+        viewModeLayout.addWidget(self.viewModeCombo)
+        viewModeLayout.addStretch()
+
+        self._sliceDebounceTimer = QTimer(self)
+        self._sliceDebounceTimer.setSingleShot(True)
+        self._sliceDebounceTimer.setInterval(20)
+        self._sliceDebounceTimer.timeout.connect(
+            lambda: self.updateOutputPlot(preserve_camera=True)
+        )
+
+        self.sliceControlsWidget = QWidget()
+        sliceControlsLayout = QVBoxLayout(self.sliceControlsWidget)
+        sliceControlsLayout.setContentsMargins(0, 0, 0, 0)
+        sliceControlsLayout.setSpacing(4)
+
+        self.sliceSlotWidgets = []
+        self.sliceAxisCombos = []
+        self.sliceSliders = []
+        self.sliceValueLabels = []
+
+        for slot_idx in range(2):
+            row_widget = QWidget()
+            row_layout = QHBoxLayout(row_widget)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+
+            lbl = QLabel(f"Const {slot_idx + 1}:")
+            axis_combo = QComboBox()
+            axis_combo.setMinimumWidth(70)
+            axis_combo.currentIndexChanged.connect(
+                lambda _idx, s=slot_idx: self._onSliceAxisChanged(s)
+            )
+
+            slider = QSlider(Qt.Horizontal)
+            slider.setRange(0, 0)
+            slider.valueChanged.connect(
+                lambda val, s=slot_idx: self._onSliceSliderChanged(s, val)
+            )
+
+            val_label = QLabel("-")
+            val_label.setMinimumWidth(145)
+
+            row_layout.addWidget(lbl)
+            row_layout.addWidget(axis_combo)
+            row_layout.addWidget(slider, 1)
+            row_layout.addWidget(val_label)
+
+            sliceControlsLayout.addWidget(row_widget)
+            self.sliceSlotWidgets.append(row_widget)
+            self.sliceAxisCombos.append(axis_combo)
+            self.sliceSliders.append(slider)
+            self.sliceValueLabels.append(val_label)
+
+        self.sliceControlsWidget.hide()
+
         self.densityLabel = QLabel("Display Points: 20%");
         self.densitySlider = QSlider(Qt.Horizontal)
         self.densitySlider.setMinimum(1)
@@ -1427,6 +1527,8 @@ class MainWindow(QMainWindow):
         layout.addLayout(buttonLayout)
         layout.addLayout(projectLayout)
         layout.addLayout(selectorLayout)
+        layout.addLayout(viewModeLayout)
+        layout.addWidget(self.sliceControlsWidget)
         layout.addLayout(densityLayout)
         layout.addLayout(queryLayout)
         layout.addWidget(self.queryResultBox)
@@ -1605,6 +1707,25 @@ class MainWindow(QMainWindow):
             self.pendingInstallerDigest = None
             reply.deleteLater()
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if (
+            getattr(self, "_lastAxisGridArgs", None) is not None
+            and hasattr(self, "graphStack")
+            and self.graphStack.isVisible()
+            and self.graphStack.currentIndex() == 1
+        ):
+            self._resizeGridTimer.start()
+
+    def _reapplyAxisGridOnResize(self):
+        if (
+            self._lastAxisGridArgs is not None
+            and self.graphStack.isVisible()
+            and self.graphStack.currentIndex() == 1
+        ):
+            self._apply_axis_grid(**self._lastAxisGridArgs)
+            self.plotter.render()
+
     def onEditorTextChanged(self):
         self.isModified = True
         self._updateFileLabel()
@@ -1720,6 +1841,125 @@ class MainWindow(QMainWindow):
         self.selectedPhysicsFile = path
         return self.savePhysicsFile()
 
+    @staticmethod
+    def _pad_flat_axis_bounds(raw_bounds, is_2d: bool):
+        b = list(raw_bounds)
+        axes = (0, 1) if is_2d else (0, 1, 2)
+        for ax in axes:
+            lo, hi = float(b[2 * ax]), float(b[2 * ax + 1])
+            if abs(hi - lo) <= 1e-12:
+                mid = 0.5 * (lo + hi)
+                pad = max(abs(mid) * 0.1, 0.5)
+                b[2 * ax] = mid - pad
+                b[2 * ax + 1] = mid + pad
+        if is_2d:
+            b[4], b[5] = 0.0, 0.0
+        return tuple(b)
+
+    @staticmethod
+    def _scale_bounds(bounds, scale: tuple[float, float, float]):
+        scx, scy, scz = scale
+        return (
+            bounds[0] * scx, bounds[1] * scx,
+            bounds[2] * scy, bounds[3] * scy,
+            bounds[4] * scz, bounds[5] * scz,
+        )
+
+    def _pick_axis_fmt(self, vmin: float, vmax: float) -> str:
+        span = abs(vmax - vmin)
+        mag = max(abs(vmin), abs(vmax), span)
+        if span == 0:
+            return "{:.2f}"
+        ratio = mag / span
+        if mag < 1e-2 or mag >= 1e4 or span < 1e-2:
+            if ratio > 100:
+                decimals = min(6, max(2, int(np.ceil(np.log10(ratio)))))
+                return f"{{:.{decimals}e}}"
+            return "{:.2e}"
+        if ratio > 50:
+            sig = min(7, max(4, int(np.ceil(np.log10(ratio))) + 1))
+            return f"{{:.{sig}g}}"
+        return "{:.3g}"
+
+    def _apply_axis_grid(
+        self,
+        xtitle: str,
+        ytitle: str,
+        ztitle: str | None = None,
+        is_2d: bool = False,
+        axes_ranges=None,
+        display_bounds=None,
+    ):
+        w = max(self.plotter.interactor.width(), 300)
+        h = max(self.plotter.interactor.height(), 240)
+        n_x = 3 if w < 520 else 4
+        n_y = 3 if h < 360 else 4
+        n_z = 4
+
+        b = axes_ranges if axes_ranges is not None else self.plotter.bounds
+        active_fmts = [
+            self._pick_axis_fmt(b[0], b[1]),
+            self._pick_axis_fmt(b[2], b[3]),
+        ] + ([] if is_2d else [self._pick_axis_fmt(b[4], b[5])])
+
+        # show_grid uses one shared fmt across axes; keep the highest precision needed
+        if all(f == "{:.2f}" for f in active_fmts):
+            fmt = "{:.2f}"
+        elif any(f.endswith("e}") for f in active_fmts):
+            decs = [
+                int(f[3:-2]) if f.endswith("e}")
+                else (max(2, int(f[3:-2]) - 1) if f.endswith("g}") else 2)
+                for f in active_fmts
+            ]
+            fmt = f"{{:.{max(decs)}e}}"
+        else:
+            sigs = [int(f[3:-2]) for f in active_fmts if f.endswith("g}")]
+            fmt = f"{{:.{max(sigs, default=3)}g}}"
+
+        kwargs = {
+            "xtitle": xtitle,
+            "ytitle": ytitle,
+            "color": "black",
+            "font_size": 12,
+            "bold": False,
+            "n_xlabels": n_x,
+            "n_ylabels": n_y,
+            "location": "outer",
+            "ticks": "outside",
+            "padding": 0.0,
+            "fmt": fmt,
+            "use_2d": is_2d,
+            "show_zaxis": not is_2d,
+            "show_zlabels": not is_2d,
+        }
+        if not is_2d:
+            kwargs["ztitle"] = ztitle or ""
+            kwargs["n_zlabels"] = n_z
+        if axes_ranges is not None:
+            kwargs["axes_ranges"] = axes_ranges
+        if display_bounds is not None:
+            kwargs["bounds"] = display_bounds
+
+        self._lastAxisGridArgs = {
+            "xtitle": xtitle,
+            "ytitle": ytitle,
+            "ztitle": ztitle,
+            "is_2d": is_2d,
+            "axes_ranges": axes_ranges,
+            "display_bounds": display_bounds,
+        }
+
+        # Note: on older PyVista releases expecting printf-style formats, swap "{:.2e}"/"{:.3g}" for "%.2e"/"%.3g"
+        return self.plotter.show_grid(**kwargs)
+
+    def _compute_display_scale(self, bounds, is_2d: bool) -> tuple[float, float, float]:
+        sx = abs(bounds[1] - bounds[0])
+        sy = abs(bounds[3] - bounds[2])
+        sz = 0.0 if is_2d else abs(bounds[5] - bounds[4])
+        max_span = max(sx, sy, sz)
+        s = (1.0 / max_span) if max_span > 1e-12 else 1.0
+        return (s, s, s)
+
     def _onDensitySliderChanged(self, value):
         self._updateDensityLabel()
         self._sliderDebounceTimer.start()
@@ -1804,6 +2044,18 @@ class MainWindow(QMainWindow):
         self.graphSourceCombo.addItem("Main Network", "main")
         self.graphSourceCombo.setEnabled(False)
         self.graphSourceCombo.blockSignals(False)
+        self._sliceDebounceTimer.stop()
+        self._isCartesianGrid = False
+        self._gridAxes = []
+        self._gridShape = ()
+        self._sliceTableGrid = None
+        self._colBoundsCache = {}
+        self.viewModeCombo.blockSignals(True)
+        self.viewModeCombo.clear()
+        self.viewModeCombo.addItem("Full", "full")
+        self.viewModeCombo.setEnabled(False)
+        self.viewModeCombo.blockSignals(False)
+        self.sliceControlsWidget.hide()
         self.saveProjectButton.setEnabled(False)
         self.epochData.clear()
         self.physicsLossData.clear()
@@ -2353,6 +2605,8 @@ class MainWindow(QMainWindow):
         self.exportCsvButton.setEnabled(True)
         self.saveImageButton.setEnabled(True)
 
+        self._cache_grid_data(meta, mat)
+        self._populate_slice_controls(meta)
         self._last_view_is_3d = None
         self.updateOutputPlot(preserve_camera=False)
 
@@ -2389,6 +2643,9 @@ class MainWindow(QMainWindow):
         self.exportCsvButton.hide()
         self.saveImageButton.hide()
         self.graphSourceCombo.hide()
+        self.viewModeLabel.hide()
+        self.viewModeCombo.hide()
+        self.sliceControlsWidget.hide()
 
     def showOutputGraph(self):
         self.graphStack.show()
@@ -2422,6 +2679,9 @@ class MainWindow(QMainWindow):
         self.exportCsvButton.show()
         self.saveImageButton.show()
         self.graphSourceCombo.show()
+        self.viewModeLabel.show()
+        self.viewModeCombo.show()
+        self._updateSliceControlsVisibility()
 
     def showPhysicsFile(self):
         self.graphStack.hide()
@@ -2453,6 +2713,9 @@ class MainWindow(QMainWindow):
         self.exportCsvButton.hide()
         self.saveImageButton.hide()
         self.graphSourceCombo.hide()
+        self.viewModeLabel.hide()
+        self.viewModeCombo.hide()
+        self.sliceControlsWidget.hide()
         for box in self.sectionEditors.values():
             box.viewport().update()
 
@@ -2486,6 +2749,9 @@ class MainWindow(QMainWindow):
         self.exportCsvButton.hide()
         self.saveImageButton.hide()
         self.graphSourceCombo.hide()
+        self.viewModeLabel.hide()
+        self.viewModeCombo.hide()
+        self.sliceControlsWidget.hide()
 
     def readOutput(self):
 
@@ -2691,6 +2957,70 @@ class MainWindow(QMainWindow):
         self.lossax.autoscale_view()
         self.losscanvas.draw_idle()
 
+
+    def _estimate_point_spacing(self, pts: np.ndarray, diag: float) -> float:
+        n = len(pts)
+        if n < 2:
+            return 0.08 * diag
+        probe_idx = np.linspace(0, n - 1, min(n, 64), dtype=int)
+        nn_dists = []
+        for i in probe_idx:
+            d2 = np.sum((pts - pts[i]) ** 2, axis=1)
+            d2[d2 <= 1e-24] = np.inf
+            nearest = float(np.min(d2))
+            if np.isfinite(nearest):
+                nn_dists.append(np.sqrt(nearest))
+        if not nn_dists:
+            return 0.08 * diag
+        return float(np.median(nn_dists))
+
+    def _build_vector_glyphs(
+        self,
+        pts_scaled: np.ndarray,
+        vecs: np.ndarray,
+        magnitude: np.ndarray,
+        scaled_bounds,
+        ref_mag: float,
+        mag_label: str,
+        is_2d: bool,
+    ):
+        cloud = pv.PolyData(pts_scaled)
+        cloud["vectors"] = vecs
+        cloud[mag_label] = magnitude
+
+        dz = 0.0 if is_2d else (scaled_bounds[5] - scaled_bounds[4])
+        diag = float(np.sqrt(
+            (scaled_bounds[1] - scaled_bounds[0]) ** 2
+            + (scaled_bounds[3] - scaled_bounds[2]) ** 2
+            + dz ** 2
+        )) or 1.0
+
+        spacing = self._estimate_point_spacing(pts_scaled, diag)
+        target_len = float(np.clip(1.15 * spacing, 0.038 * diag, 0.095 * diag))
+
+        # Keep arrow lengths readable across wide dynamic ranges; color stays exact
+        safe_ref = ref_mag if ref_mag > 1e-12 else float(np.max(magnitude))
+        if safe_ref <= 1e-12:
+            safe_ref = 1.0
+        cloud["glyph_mag"] = np.clip(magnitude, 0.45 * safe_ref, 1.3 * safe_ref)
+
+        scale_factor = target_len / safe_ref
+        self._currentVectorScaleFactor = scale_factor
+
+        arrow_geom = pv.Arrow(
+            tip_length=0.30,
+            tip_radius=0.14,
+            shaft_radius=0.055,
+            tip_resolution=6,
+            shaft_resolution=6,
+        )
+        return cloud.glyph(
+            orient="vectors",
+            scale="glyph_mag",
+            factor=scale_factor,
+            geom=arrow_geom,
+        )
+
     def queryPointFromSamples(self, coords: list[float]) -> dict:
         """
         Estimates all graph quantities at `coords` by interpolating `self.mat`.
@@ -2854,12 +3184,18 @@ class MainWindow(QMainWindow):
                     name=f"query_crosshair_{idx}",
                 )
 
-    def _drawQueryMarker(self, coords: list[float]):
+    def _drawQueryMarker(self, coords: list[float], raw_bounds=None, display_scale=None, free_axes=None, fixed_axes=None):
         quantity = self.visualizationSelector.currentData()
         if quantity is None or self.graphMetadata is None:
             return
 
+        if fixed_axes and not self._is_query_on_slice(coords, fixed_axes):
+            return
+
         num_inputs = self.graphMetadata["num_inputs"]
+        eff_axes = free_axes if free_axes is not None else list(range(num_inputs))
+        eff_dim = len(eff_axes)
+
         results = self._queriedResults
         if results is None:
             try:
@@ -2867,7 +3203,10 @@ class MainWindow(QMainWindow):
             except Exception:
                 return
 
-        b = self.plotter.bounds
+        scale_xyz = display_scale if display_scale is not None else (1.0, 1.0, 1.0)
+        scx, scy, scz = scale_xyz
+        base_bounds = raw_bounds if raw_bounds is not None else self.plotter.bounds
+        b = self._scale_bounds(base_bounds, scale_xyz)
         diag = float(np.sqrt((b[1] - b[0]) ** 2 + (b[3] - b[2]) ** 2 + (b[5] - b[4]) ** 2))
         if diag <= 1e-12:
             diag = 1.0
@@ -2876,105 +3215,210 @@ class MainWindow(QMainWindow):
         qname = quantity["name"]
         negate = self.negateVectorCheckBox.isChecked()
 
-        # 1. Scalar quantities (1D curves, 2D surfaces/heatmaps, 3D volumes, 1D gradients)
         if qtype == "scalar":
             val = float(results[qname])
-            if num_inputs == 1:
-                center = (coords[0], val, 0.0)
-            elif num_inputs == 2:
-                z_val = (1e-4 * diag) if self.flatHeatmapCheckBox.isChecked() else val
-                center = (coords[0], coords[1], z_val)
+            if eff_dim == 1:
+                center = (coords[eff_axes[0]] * scx, val * scy, 0.0)
+            elif eff_dim == 2:
+                z_val = (1e-4 * diag) if self.flatHeatmapCheckBox.isChecked() else (val * scz)
+                center = (coords[eff_axes[0]] * scx, coords[eff_axes[1]] * scy, z_val)
                 if not self.flatHeatmapCheckBox.isChecked():
-                    # Vertical drop-line from domain base to the queried surface height
-                    drop_line = pv.Line((coords[0], coords[1], b[4]), center)
+                    drop_line = pv.Line((coords[eff_axes[0]] * scx, coords[eff_axes[1]] * scy, b[4]), center)
                     self.plotter.add_mesh(
-                        drop_line,
-                        color="#e53935",
-                        line_width=2.0,
-                        opacity=0.8,
-                        lighting=False,
-                        name="query_dropline",
+                        drop_line, color="#e53935", line_width=2.0,
+                        opacity=0.8, lighting=False, name="query_dropline",
                     )
-            elif num_inputs == 3:
-                center = (coords[0], coords[1], coords[2])
+            elif eff_dim == 3:
+                center = (coords[eff_axes[0]] * scx, coords[eff_axes[1]] * scy, coords[eff_axes[2]] * scz)
                 self._add_3d_query_crosshair(center, b)
             else:
                 return
 
             pt_cloud = pv.PolyData([center])
             self.plotter.add_mesh(
-                pt_cloud,
-                color="#e53935",
-                render_points_as_spheres=True,
-                point_size=16 if self.is_3d_view else 14,
-                lighting=False,
-                name="query_marker",
+                pt_cloud, color="#e53935", render_points_as_spheres=True,
+                point_size=16 if self.is_3d_view else 14, lighting=False, name="query_marker",
             )
 
-            # For 1D gradients (e.g., dy_dx), also render a directional arrow along the x-axis
-            if self._is_gradient_quantity(quantity) and abs(val) > 1e-12:
+            if self._is_gradient_quantity(quantity) and abs(val) > 1e-12 and not fixed_axes:
                 grad_val = -val if negate else val
                 direction = (1.0 if grad_val >= 0 else -1.0, 0.0, 0.0)
-                scale = self._currentVectorScaleFactor or (0.15 * diag / max(abs(grad_val), 1e-12))
-                arrow_len = float(np.clip(abs(grad_val) * scale, 0.04 * diag, 0.35 * diag))
+                scale = self._currentVectorScaleFactor or (0.08 * diag / max(abs(grad_val), 1e-12))
+                arrow_len = float(np.clip(abs(grad_val) * scale, 0.05 * diag, 0.14 * diag))
                 arrow = pv.Arrow(
-                    start=center,
-                    direction=direction,
-                    tip_length=0.3,
-                    tip_radius=0.14,
-                    shaft_radius=0.06,
-                    scale=arrow_len,
+                    start=center, direction=direction, tip_length=0.30,
+                    tip_radius=0.14, shaft_radius=0.055, scale=arrow_len,
                 )
                 self.plotter.add_mesh(arrow, color="#e53935", lighting=False, name="query_arrow")
 
-        # 2. Vector & multi-dimensional gradient quantities (2D, 3D, and 2D/3D slices of 4D+)
         elif qtype == "vector":
             axes = quantity["axes"]
             raw_vec = np.asarray(results[qname], dtype=np.float64)
             if negate:
                 raw_vec = -raw_vec
 
-            if len(axes) == 2:
-                z_lift = 1e-4 * diag
-                center = (coords[axes[0]], coords[axes[1]], z_lift)
-                direction = np.array([raw_vec[0], raw_vec[1], 0.0], dtype=np.float64)
-            elif len(axes) == 3:
-                center = (coords[axes[0]], coords[axes[1]], coords[axes[2]])
-                direction = np.array([raw_vec[0], raw_vec[1], raw_vec[2]], dtype=np.float64)
-                self._add_3d_query_crosshair(center, b)
+            if fixed_axes:
+                if eff_dim == 1:
+                    mag = float(np.linalg.norm(raw_vec))
+                    center = (coords[eff_axes[0]] * scx, mag * scy, 0.0)
+                    self.plotter.add_mesh(
+                        pv.PolyData([center]), color="#e53935",
+                        render_points_as_spheres=True, point_size=14, lighting=False, name="query_marker",
+                    )
+                    return
+                elif eff_dim == 2:
+                    a0, a1 = eff_axes
+                    axis_to_comp = {ax: i for i, ax in enumerate(axes)}
+                    v0 = float(raw_vec[axis_to_comp[a0]]) if a0 in axis_to_comp else 0.0
+                    v1 = float(raw_vec[axis_to_comp[a1]]) if a1 in axis_to_comp else 0.0
+                    center = (coords[a0] * scx, coords[a1] * scy, 1e-4 * diag)
+                    disp_dir = np.array([v0, v1, 0.0], dtype=np.float64)
+                    mag = float(np.hypot(v0, v1))
+                    is_3d_arrow = False
+                else:
+                    return
             else:
-                return
+                if len(axes) == 2:
+                    center = (coords[axes[0]] * scx, coords[axes[1]] * scy, 1e-4 * diag)
+                    disp_dir = np.array([raw_vec[0], raw_vec[1], 0.0], dtype=np.float64)
+                    is_3d_arrow = False
+                elif len(axes) == 3:
+                    center = (coords[axes[0]] * scx, coords[axes[1]] * scy, coords[axes[2]] * scz)
+                    disp_dir = np.array([raw_vec[0], raw_vec[1], raw_vec[2]], dtype=np.float64)
+                    self._add_3d_query_crosshair(center, b)
+                    is_3d_arrow = True
+                else:
+                    return
+                mag = float(np.linalg.norm(raw_vec))
 
-            anchor = pv.PolyData([center])
             self.plotter.add_mesh(
-                anchor,
-                color="#e53935",
-                render_points_as_spheres=True,
-                point_size=14 if len(axes) == 3 else 10,
-                lighting=False,
-                name="query_marker",
+                pv.PolyData([center]), color="#e53935", render_points_as_spheres=True,
+                point_size=14 if is_3d_arrow else 10, lighting=False, name="query_marker",
             )
 
-            mag = float(np.linalg.norm(direction))
-            if mag > 1e-12:
-                scale = self._currentVectorScaleFactor if self._currentVectorScaleFactor is not None else (0.15 * diag / mag)
-                arrow_len = float(np.clip(mag * scale, 0.05 * diag, 0.35 * diag))
+            if mag > 1e-12 and np.linalg.norm(disp_dir) > 1e-12:
+                # Vector block:
+                scale = (
+                    self._currentVectorScaleFactor
+                    if self._currentVectorScaleFactor is not None
+                    else (0.08 * diag / mag)
+                )
+                arrow_len = float(np.clip(mag * scale, 0.05 * diag, 0.14 * diag))
                 arrow = pv.Arrow(
-                    start=center,
-                    direction=tuple(direction),
-                    tip_length=0.3,
-                    tip_radius=0.16 if len(axes) == 3 else 0.14,
-                    shaft_radius=0.075 if len(axes) == 3 else 0.06,
+                    start=center, direction=tuple(disp_dir), tip_length=0.30,
+                    tip_radius=0.16 if is_3d_arrow else 0.14,
+                    shaft_radius=0.065 if is_3d_arrow else 0.055,
                     scale=arrow_len,
                 )
-                self.plotter.add_mesh(
-                    arrow,
-                    color="#e53935",
-                    lighting=False,
-                    name="query_arrow",
-                )
+                self.plotter.add_mesh(arrow, color="#e53935", lighting=False, name="query_arrow")
 
-    def resetOutputView(self):
+    def _add_contour_overlay(
+        self, numInputs, scalar_qty, warp_2d=False, has_existing_scalar_bar=False,
+        monochrome_2d=False, display_scale=None, free_axes=None, fixed_axes=None,
+    ):
+        col_idx = scalar_qty["column_start"]
+        vmin, vmax = self._get_col_bounds(col_idx)
+        if np.isclose(vmin, vmax):
+            return
+
+        levels = np.linspace(vmin, vmax, 10)[1:-1]
+        name = scalar_qty["name"]
+        eff_dim = len(free_axes) if free_axes is not None else numInputs
+
+        if fixed_axes and eff_dim == 2:
+            grid, _ = self._build_slice_2d_grid(
+                free_axes, fixed_axes,
+                scalar_values=self._sliceTableGrid[..., col_idx],
+                scalar_name=name, warp_2d=warp_2d,
+            )
+        else:
+            values = np.asarray(self.mat.getCol(col_idx), dtype=np.float64)
+            grid, _ = self._build_structured_grid(
+                numInputs, scalar_values=values, scalar_name=name, warp_2d=warp_2d
+            )
+        if grid is None:
+            return
+
+        contours = grid.contour(isosurfaces=levels, scalars=name)
+        if contours.n_points == 0:
+            return
+
+        actor = None
+        if eff_dim == 2:
+            if monochrome_2d:
+                actor = self.plotter.add_mesh(contours, color="black", line_width=2.5, lighting=False)
+            else:
+                bar_args = {
+                    "title": name, "vertical": True,
+                    "position_x": 0.03 if has_existing_scalar_bar else 0.88,
+                    "position_y": 0.2, "width": 0.06, "height": 0.6,
+                    "color": "black", "title_font_size": 12, "label_font_size": 10,
+                }
+                actor = self.plotter.add_mesh(
+                    contours, scalars=name, cmap="plasma", clim=(vmin, vmax),
+                    line_width=3, lighting=False, show_scalar_bar=True, scalar_bar_args=bar_args,
+                )
+        elif eff_dim == 3:
+            bar_args = {
+                "title": name, "vertical": True,
+                "position_x": 0.03 if has_existing_scalar_bar else 0.88,
+                "position_y": 0.2, "width": 0.06, "height": 0.6,
+                "color": "white", "title_font_size": 12, "label_font_size": 10,
+            }
+            actor = self.plotter.add_mesh(
+                contours, scalars=name,
+                cmap="plasma" if has_existing_scalar_bar else "viridis",
+                clim=(vmin, vmax), opacity=0.32, smooth_shading=True,
+                show_scalar_bar=True, scalar_bar_args=bar_args,
+            )
+
+        if actor is not None and display_scale is not None:
+            actor.SetScale(*display_scale)
+
+    def _add_source_object_overlay(self, numInputs, display_scale=None, free_axes=None, fixed_axes=None):
+        """Extracts the 50% isosurface/outline of |laplacian_*| from the full-resolution grid."""
+        lap_qty = next(
+            (q for q in self.graphMetadata["quantities"]
+             if q["type"] == "scalar" and q["name"].startswith("laplacian_")),
+            None,
+        )
+        if lap_qty is None:
+            return
+
+        col_idx = lap_qty["column_start"]
+        rho = np.abs(np.asarray(self.mat.getCol(col_idx), dtype=np.float64))
+        max_rho = float(np.max(rho))
+        if max_rho <= 1e-12:
+            return
+
+        eff_dim = len(free_axes) if free_axes is not None else numInputs
+        if fixed_axes and eff_dim == 2:
+            rho_nd = np.abs(self._sliceTableGrid[..., col_idx])
+            grid, _ = self._build_slice_2d_grid(
+                free_axes, fixed_axes, scalar_values=rho_nd,
+                scalar_name="__source_density", warp_2d=False,
+            )
+        else:
+            grid, _ = self._build_structured_grid(
+                numInputs, scalar_values=rho, scalar_name="__source_density", warp_2d=False
+            )
+        if grid is None:
+            return
+
+        iso = grid.contour(isosurfaces=[0.5 * max_rho], scalars="__source_density")
+        if iso.n_points == 0:
+            return
+
+        actor = None
+        if eff_dim == 2:
+            actor = self.plotter.add_mesh(iso, color="#e6550d", line_width=4, lighting=False)
+        elif eff_dim == 3:
+            actor = self.plotter.add_mesh(iso, color="#e6550d", opacity=0.65, smooth_shading=True)
+
+        if actor is not None and display_scale is not None:
+            actor.SetScale(*display_scale)
+
+    def _configure_view_mode(self):
         if self.is_3d_view:
             self.plotter.enable_trackball_style()
             self.plotter.disable_parallel_projection()
@@ -2983,7 +3427,246 @@ class MainWindow(QMainWindow):
             self.plotter.enable_2d_style()
             self.plotter.view_xy()
             self.plotter.enable_parallel_projection()
+
+    def resetOutputView(self):
+        self._configure_view_mode()
         self.plotter.reset_camera()
+        self.plotter.camera.zoom(0.75)
+
+    def _cache_grid_data(self, meta, mat):
+        self._isCartesianGrid = False
+        self._gridAxes = []
+        self._gridShape = ()
+        self._sliceTableGrid = None
+        self._colBoundsCache = {}
+
+        if meta is None or mat.size() == 0:
+            return
+
+        num_inputs = meta["num_inputs"]
+        rows = mat.getRows()
+        cols = mat.getCols()
+        table = np.asarray(mat.data, dtype=np.float64).reshape((rows, cols))
+
+        for c in range(cols):
+            col = table[:, c]
+            self._colBoundsCache[c] = (float(np.min(col)), float(np.max(col)))
+
+        if num_inputs in (2, 3):
+            unique_axes = [np.unique(table[:, d]) for d in range(num_inputs)]
+            grid_shape = tuple(len(u) for u in unique_axes)
+            if all(n >= 2 for n in grid_shape) and int(np.prod(grid_shape)) == rows:
+                # Matches Domain::generateGrid() C-order (last axis increments fastest)
+                self._isCartesianGrid = True
+                self._gridAxes = unique_axes
+                self._gridShape = grid_shape
+                self._sliceTableGrid = table.reshape((*grid_shape, cols))
+
+    def _get_col_bounds(self, col_idx: int) -> tuple[float, float]:
+        if col_idx in self._colBoundsCache:
+            return self._colBoundsCache[col_idx]
+        col = np.asarray(self.mat.getCol(col_idx), dtype=np.float64)
+        bounds = (float(np.min(col)), float(np.max(col)))
+        self._colBoundsCache[col_idx] = bounds
+        return bounds
+
+    def _populate_slice_controls(self, meta):
+        self._sliceDebounceTimer.stop()
+        num_inputs = meta["num_inputs"]
+        input_names = meta["input_names"]
+
+        self.viewModeCombo.blockSignals(True)
+        self.viewModeCombo.clear()
+        if num_inputs == 1:
+            self.viewModeCombo.addItem("Full (2D Curve)", "full")
+            self.viewModeCombo.setEnabled(False)
+        elif num_inputs == 2:
+            self.viewModeCombo.addItem("Full (3D Surface)", "full")
+            self.viewModeCombo.addItem("2D Slice (1 constant)", "slice_2d")
+            self.viewModeCombo.setEnabled(self._isCartesianGrid)
+        elif num_inputs == 3:
+            self.viewModeCombo.addItem("Full (3D Volume)", "full")
+            self.viewModeCombo.addItem("3D Slice (1 constant)", "slice_3d")
+            self.viewModeCombo.addItem("2D Slice (2 constants)", "slice_2d")
+            self.viewModeCombo.setEnabled(self._isCartesianGrid)
+        else:
+            self.viewModeCombo.addItem("Full", "full")
+            self.viewModeCombo.setEnabled(False)
+        self.viewModeCombo.setCurrentIndex(0)
+        self.viewModeCombo.blockSignals(False)
+
+        self._sliceAxisValues = {}
+        if self._isCartesianGrid and num_inputs in (2, 3):
+            default_axes = [num_inputs - 1, num_inputs - 2]
+            self._slicePrevAxes = list(default_axes)
+            for slot_idx in range(2):
+                combo = self.sliceAxisCombos[slot_idx]
+                combo.blockSignals(True)
+                combo.clear()
+                for ax_idx, name in enumerate(input_names):
+                    combo.addItem(name, ax_idx)
+                combo.setCurrentIndex(default_axes[slot_idx])
+                combo.blockSignals(False)
+                self._configure_slice_slider_for_axis(slot_idx, default_axes[slot_idx])
+
+        self._updateSliceControlsVisibility()
+
+    def _configure_slice_slider_for_axis(self, slot_idx: int, axis_idx: int):
+        if not self._isCartesianGrid or axis_idx >= len(self._gridAxes):
+            return
+        vals = self._gridAxes[axis_idx]
+        default_pos = len(vals) // 2
+        pos = int(np.clip(self._sliceAxisValues.get(axis_idx, default_pos), 0, len(vals) - 1))
+        self._sliceAxisValues[axis_idx] = pos
+
+        slider = self.sliceSliders[slot_idx]
+        slider.blockSignals(True)
+        slider.setRange(0, len(vals) - 1)
+        slider.setValue(pos)
+        slider.blockSignals(False)
+        self._update_slice_value_label(slot_idx, axis_idx, pos)
+
+    def _update_slice_value_label(self, slot_idx: int, axis_idx: int, pos: int):
+        if not self._isCartesianGrid or self.graphMetadata is None:
+            self.sliceValueLabels[slot_idx].setText("-")
+            return
+        vals = self._gridAxes[axis_idx]
+        name = self.graphMetadata["input_names"][axis_idx]
+        self.sliceValueLabels[slot_idx].setText(f"{name} = {vals[pos]:.4g}  ({pos + 1}/{len(vals)})")
+
+    def _get_required_fixed_count(self, num_inputs: int, mode: str) -> int:
+        if mode == "full" or not self._isCartesianGrid:
+            return 0
+        if num_inputs == 2 and mode == "slice_2d":
+            return 1
+        if num_inputs == 3 and mode == "slice_3d":
+            return 1
+        if num_inputs == 3 and mode == "slice_2d":
+            return 2
+        return 0
+
+    def _updateSliceControlsVisibility(self):
+        if self.graphMetadata is None or self.graphStack.currentIndex() != 1:
+            self.sliceControlsWidget.hide()
+            return
+        mode = self.viewModeCombo.currentData() or "full"
+        fixed_count = self._get_required_fixed_count(self.graphMetadata["num_inputs"], mode)
+        self.sliceControlsWidget.setVisible(fixed_count > 0)
+        self.sliceSlotWidgets[0].setVisible(fixed_count >= 1)
+        self.sliceSlotWidgets[1].setVisible(fixed_count >= 2)
+
+    def _onViewModeChanged(self):
+        self._sliceDebounceTimer.stop()
+        self._updateSliceControlsVisibility()
+        self.updateOutputPlot(preserve_camera=False)
+
+    def _onSliceAxisChanged(self, slot_idx: int):
+        if not self._isCartesianGrid or self.graphMetadata is None:
+            return
+        combo = self.sliceAxisCombos[slot_idx]
+        new_axis = combo.currentData()
+        if new_axis is None:
+            return
+
+        # Keep both constant sliders locked to distinct input axes by swapping on collision
+        other_idx = 1 - slot_idx
+        prev_axis = self._slicePrevAxes[slot_idx]
+        other_combo = self.sliceAxisCombos[other_idx]
+        if other_combo.currentData() == new_axis and prev_axis != new_axis:
+            other_combo.blockSignals(True)
+            other_pos = other_combo.findData(prev_axis)
+            if other_pos != -1:
+                other_combo.setCurrentIndex(other_pos)
+            other_combo.blockSignals(False)
+            self._slicePrevAxes[other_idx] = prev_axis
+            self._configure_slice_slider_for_axis(other_idx, prev_axis)
+
+        self._slicePrevAxes[slot_idx] = new_axis
+        self._configure_slice_slider_for_axis(slot_idx, new_axis)
+        self.updateOutputPlot(preserve_camera=False)
+
+    def _onSliceSliderChanged(self, slot_idx: int, value: int):
+        if not self._isCartesianGrid:
+            return
+        axis_idx = self.sliceAxisCombos[slot_idx].currentData()
+        if axis_idx is None:
+            return
+        self._sliceAxisValues[axis_idx] = value
+        self._update_slice_value_label(slot_idx, axis_idx, value)
+        self._sliceDebounceTimer.start()
+
+    def _get_slice_config(self, num_inputs: int):
+        """Returns (mode, fixed_axes_dict, free_axes_list)."""
+        mode = self.viewModeCombo.currentData() or "full"
+        fixed_count = self._get_required_fixed_count(num_inputs, mode)
+        if fixed_count == 0:
+            return "full", {}, list(range(num_inputs))
+
+        fixed_axes = {}
+        for slot_idx in range(fixed_count):
+            ax = self.sliceAxisCombos[slot_idx].currentData()
+            if ax is None or ax >= num_inputs:
+                continue
+            pos = int(np.clip(self.sliceSliders[slot_idx].value(), 0, len(self._gridAxes[ax]) - 1))
+            fixed_axes[ax] = pos
+
+        free_axes = [a for a in range(num_inputs) if a not in fixed_axes]
+        return mode, fixed_axes, free_axes
+
+    def _format_slice_title(self, base_title: str, input_names: list[str], fixed_axes: dict) -> str:
+        if not fixed_axes:
+            return base_title
+        parts = [f"{input_names[ax]}={self._gridAxes[ax][idx]:.4g}" for ax, idx in sorted(fixed_axes.items())]
+        return f"{base_title}  ({', '.join(parts)})"
+
+    def _build_slice_2d_grid(self, free_axes, fixed_axes, scalar_values=None, scalar_name="scalar", warp_2d=False):
+        if not self._isCartesianGrid or self._sliceTableGrid is None:
+            return None, None
+        a0, a1 = free_axes
+        u0, u1 = self._gridAxes[a0], self._gridAxes[a1]
+        X, Y = np.meshgrid(u0, u1, indexing="ij")
+        if scalar_values is not None:
+            slicer = [slice(None)] * len(self._gridAxes)
+            for ax, idx in fixed_axes.items():
+                slicer[ax] = idx
+            V2d = scalar_values[tuple(slicer)]
+            Z = V2d if warp_2d else np.zeros_like(X)
+            grid = pv.StructuredGrid(X, Y, Z)
+            grid[scalar_name] = V2d.ravel(order="F")
+        else:
+            grid = pv.StructuredGrid(X, Y, np.zeros_like(X))
+        return grid, (u0, u1)
+
+    def _extract_slice_1d(self, free_axis: int, fixed_axes: dict, col_idx: int):
+        if not self._isCartesianGrid or self._sliceTableGrid is None:
+            return None, None
+        slicer = [slice(None)] * len(self._gridAxes)
+        for ax, idx in fixed_axes.items():
+            slicer[ax] = idx
+        return self._gridAxes[free_axis], self._sliceTableGrid[..., col_idx][tuple(slicer)]
+
+    def _get_2d_subsample_indices(self, nx: int, ny: int):
+        total = nx * ny
+        pct = self.densitySlider.value()
+        if pct >= 100 or total <= 2:
+            return np.arange(total, dtype=int)
+        target_total = max(2, int(round(total * (pct / 100.0))))
+        per_axis = max(2, int(round(target_total ** 0.5)))
+        ix = np.unique(np.round(np.linspace(0, nx - 1, min(nx, per_axis))).astype(int))
+        iy = np.unique(np.round(np.linspace(0, ny - 1, min(ny, per_axis))).astype(int))
+        grid_idx = np.arange(total, dtype=int).reshape((nx, ny))
+        return grid_idx[np.ix_(ix, iy)].ravel()
+
+    def _is_query_on_slice(self, coords: list[float], fixed_axes: dict) -> bool:
+        if not fixed_axes:
+            return True
+        for ax, idx in fixed_axes.items():
+            vals = self._gridAxes[ax]
+            target = float(vals[idx])
+            step = float(np.median(np.diff(vals))) if len(vals) > 1 else 1.0
+            if abs(coords[ax] - target) > 0.51 * max(abs(step), 1e-12):
+                return False
+        return True
 
     def _build_structured_grid(self, numInputs, scalar_values=None, scalar_name="scalar", warp_2d=False):
         if numInputs == 2:
@@ -3020,102 +3703,7 @@ class MainWindow(QMainWindow):
 
         return None, None
 
-    def _add_contour_overlay(self, numInputs, scalar_qty, warp_2d=False, has_existing_scalar_bar=False, monochrome_2d=False):  
-        values = np.asarray(self.mat.getCol(scalar_qty["column_start"]), dtype=np.float64)
-        vmin, vmax = float(np.min(values)), float(np.max(values))
-        if np.isclose(vmin, vmax):
-            return
-
-        levels = np.linspace(vmin, vmax, 10)[1:-1]
-        name = scalar_qty["name"]
-
-        grid, _ = self._build_structured_grid(
-            numInputs, scalar_values=values, scalar_name=name, warp_2d=warp_2d
-        )
-        if grid is None:
-            return
-
-        contours = grid.contour(isosurfaces=levels, scalars=name)
-        if contours.n_points == 0:
-            return
-
-        if numInputs == 2:
-            if monochrome_2d:
-                self.plotter.add_mesh(contours, color="black", line_width=2.5, lighting=False)
-            else:
-                bar_args = {
-                    "title": name,
-                    "vertical": True,
-                    "position_x": 0.03 if has_existing_scalar_bar else 0.88,
-                    "position_y": 0.2,
-                    "width": 0.06,
-                    "height": 0.6,
-                    "color": "black",
-                    "title_font_size": 12,
-                    "label_font_size": 10,
-                }
-                self.plotter.add_mesh(
-                    contours,
-                    scalars=name,
-                    cmap="plasma",
-                    line_width=3,
-                    lighting=False,
-                    show_scalar_bar=True,
-                    scalar_bar_args=bar_args,
-                )
-        elif numInputs == 3:
-            bar_args = {
-                "title": name,
-                "vertical": True,
-                "position_x": 0.03 if has_existing_scalar_bar else 0.88,
-                "position_y": 0.2,
-                "width": 0.06,
-                "height": 0.6,
-                "color": "white",
-                "title_font_size": 12,
-                "label_font_size": 10,
-            }
-            self.plotter.add_mesh(
-                contours,
-                scalars=name,
-                cmap="plasma" if has_existing_scalar_bar else "viridis",
-                opacity=0.32,
-                smooth_shading=True,
-                show_scalar_bar=True,
-                scalar_bar_args=bar_args,
-            )
-
-    def _add_source_object_overlay(self, numInputs):
-        """Extracts the 50% isosurface/outline of |laplacian_*| from the full-resolution grid."""
-        lap_qty = next(
-            (q for q in self.graphMetadata["quantities"]
-             if q["type"] == "scalar" and q["name"].startswith("laplacian_")),
-            None,
-        )
-        if lap_qty is None:
-            return
-
-        rho = np.abs(np.asarray(self.mat.getCol(lap_qty["column_start"]), dtype=np.float64))
-        max_rho = float(np.max(rho))
-        if max_rho <= 1e-12:
-            return
-
-        grid, _ = self._build_structured_grid(
-            numInputs, scalar_values=rho, scalar_name="__source_density", warp_2d=False
-        )
-        if grid is None:
-            return
-
-        iso = grid.contour(isosurfaces=[0.5 * max_rho], scalars="__source_density")
-        if iso.n_points == 0:
-            return
-
-        if numInputs == 2:
-            self.plotter.add_mesh(iso, color="#e6550d", line_width=4, lighting=False)
-        elif numInputs == 3:
-            self.plotter.add_mesh(iso, color="#e6550d", opacity=0.65, smooth_shading=True)
-
-    def _add_vector_streamlines(self, count, start, negate, sub_idx):
+    def _add_vector_streamlines(self, count, start, negate, sub_idx, display_scale=None):
         if count == 2:
             grid, axis_arrays = self._build_structured_grid(2)
             if grid is None:
@@ -3180,7 +3768,7 @@ class MainWindow(QMainWindow):
         if streams.n_points == 0:
             return False
 
-        self.plotter.add_mesh(
+        actor = self.plotter.add_mesh(
             streams,
             scalars="Magnitude",
             cmap="viridis",
@@ -3199,6 +3787,8 @@ class MainWindow(QMainWindow):
                 "label_font_size": 10,
             },
         )
+        if display_scale is not None:
+            actor.SetScale(*display_scale)
         return True
 
     def exportGraphCsv(self):
@@ -3293,111 +3883,224 @@ class MainWindow(QMainWindow):
             self.status.setText("Physics modified — retrain before saving project or running live model queries")
     
     def updateOutputPlot(self, preserve_camera=False):
-        if (self.mat.size() == 0 or self.graphMetadata is None):
+        if self.mat.size() == 0 or self.graphMetadata is None:
             return
 
         quantity = self.visualizationSelector.currentData()
-
         if quantity is None:
             return
 
         metadata = self.graphMetadata
-
         numInputs = metadata["num_inputs"]
-
+        input_names = metadata["input_names"]
         start = quantity["column_start"]
         count = quantity["column_count"]
 
+        mode, fixed_axes, free_axes = self._get_slice_config(numInputs)
+        eff_dim = len(free_axes)
+        is_sliced = bool(fixed_axes)
+        plot_title = self._format_slice_title(quantity["name"], input_names, fixed_axes)
+
         is_vector = quantity["type"] == "vector"
-        self.negateVectorCheckBox.setEnabled(is_vector)
-        self.showStreamlinesCheckBox.setEnabled(is_vector and numInputs == count)
-        self.flatHeatmapCheckBox.setEnabled(quantity["type"] == "scalar" and numInputs == 2)
+        self.negateVectorCheckBox.setEnabled(is_vector and eff_dim >= 2)
+        self.showStreamlinesCheckBox.setEnabled(
+            is_vector and not is_sliced and numInputs == count
+        )
+        self.flatHeatmapCheckBox.setEnabled(
+            quantity["type"] == "scalar" and eff_dim == 2
+        )
 
-        can_contour = numInputs in (2, 3) and self.contourScalarSelector.count() > 0
+        can_contour = eff_dim in (2, 3) and self.contourScalarSelector.count() > 0
         self.showContoursCheckBox.setEnabled(can_contour)
-        self.contourScalarSelector.setEnabled(can_contour and self.showContoursCheckBox.isChecked() and is_vector)
+        self.contourScalarSelector.setEnabled(
+            can_contour and self.showContoursCheckBox.isChecked() and is_vector
+        )
 
-        uses_point_density = is_vector or (quantity["type"] == "scalar" and numInputs == 3)
+        has_laplacian = any(
+            q["type"] == "scalar" and q["name"].startswith("laplacian_")
+            for q in metadata["quantities"]
+        )
+        self.showSourceCheckBox.setEnabled(has_laplacian and eff_dim in (2, 3))
+
+        uses_point_density = (
+            (is_vector and eff_dim >= 2)
+            or (quantity["type"] == "scalar" and eff_dim == 3)
+        )
         self.densitySlider.setEnabled(uses_point_density)
 
         saved_cam = self.plotter.camera_position if preserve_camera else None
 
         self.plotter.clear()
+        self.plotter.set_scale(1.0, 1.0, 1.0)
+        self._lastAxisGridArgs = None
         self._currentVectorScaleFactor = None
-        is_scalar_2d = quantity["type"] == "scalar" and numInputs == 2
-        self.flatHeatmapCheckBox.setEnabled(is_scalar_2d)
 
         has_query = self._queriedPoint is not None
+        grid_kwargs = None
 
         if quantity["type"] == "scalar":
-            values = np.asarray(self.mat.getCol(start), dtype=np.float64)
-            if numInputs == 1:
+            global_vmin, global_vmax = self._get_col_bounds(start)
+            clim = (
+                (global_vmin, global_vmax)
+                if not np.isclose(global_vmin, global_vmax)
+                else (global_vmin - 0.5, global_vmax + 0.5)
+            )
+
+            if eff_dim == 1:
                 self.is_3d_view = False
+                a0 = free_axes[0]
+                if is_sliced:
+                    x, values = self._extract_slice_1d(a0, fixed_axes, start)
+                    if x is None:
+                        self.status.setText("Slice view requires a complete Cartesian grid.")
+                        return
+                    y_min, y_max = global_vmin, global_vmax
+                    line_color = "#0d47a1"
+                else:
+                    x = np.asarray(self.mat.getCol(0), dtype=np.float64)
+                    values = np.asarray(self.mat.getCol(start), dtype=np.float64)
+                    y_min, y_max = float(values.min()), float(values.max())
+                    line_color = "cyan"
+
                 self._updateDensityLabel(len(values))
-                x = np.asarray(self.mat.getCol(0), dtype=np.float64)
                 pts = np.column_stack((x, values, np.zeros_like(x)))
                 line = pv.lines_from_points(pts)
-                self.plotter.add_mesh(line, color="cyan", line_width=3, scalar_bar_args={"title": quantity["name"], "vertical": True, "position_x": .88, "position_y": .2, "width": .06, "height": .6, "color": "white", "title_font_size": 12, "label_font_size": 10,},)
-                if self._queriedPoint is not None: 
-                    self._drawQueryMarker(self._queriedPoint)
-                self.plotter.show_grid(xtitle=metadata["input_names"][0], ytitle=quantity["name"],)
-            elif numInputs == 2:
-                flat_2d = self.flatHeatmapCheckBox.isChecked()
-                self.is_3d_view = not flat_2d
-                self._updateDensityLabel(len(values))
-                grid, _ = self._build_structured_grid(
-                    2, scalar_values=values, scalar_name=quantity["name"], warp_2d=not flat_2d
+                raw_bounds = self._pad_flat_axis_bounds(
+                    (float(x.min()), float(x.max()), y_min, y_max, 0.0, 0.0),
+                    is_2d=True,
+                )
+                display_scale = self._compute_display_scale(raw_bounds, is_2d=True)
+                scaled_bounds = self._scale_bounds(raw_bounds, display_scale)
+
+                actor = self.plotter.add_mesh(line, color=line_color, line_width=3)
+                actor.SetScale(*display_scale)
+
+                if self._queriedPoint is not None:
+                    self._drawQueryMarker(
+                        self._queriedPoint, raw_bounds, display_scale,
+                        free_axes=free_axes, fixed_axes=fixed_axes,
+                    )
+
+                grid_kwargs = dict(
+                    xtitle=input_names[a0],
+                    ytitle=quantity["name"],
+                    is_2d=True,
+                    axes_ranges=raw_bounds,
+                    display_bounds=scaled_bounds,
                 )
 
-                if grid is None:
-                    self.status.setText("Graph does not form a complete grid.")
-                    return
-                
-                self.plotter.add_mesh(
+            elif eff_dim == 2:
+                flat_2d = self.flatHeatmapCheckBox.isChecked()
+                self.is_3d_view = not flat_2d
+                a0, a1 = free_axes
+
+                if is_sliced:
+                    grid, (u0, u1) = self._build_slice_2d_grid(
+                        free_axes, fixed_axes,
+                        scalar_values=self._sliceTableGrid[..., start],
+                        scalar_name=quantity["name"],
+                        warp_2d=not flat_2d,
+                    )
+                    if grid is None:
+                        self.status.setText("Slice view requires a complete Cartesian grid.")
+                        return
+                    self._updateDensityLabel(grid.n_points)
+                    raw_bounds = self._pad_flat_axis_bounds(
+                        (
+                            float(u0.min()), float(u0.max()),
+                            float(u1.min()), float(u1.max()),
+                            0.0 if flat_2d else global_vmin,
+                            0.0 if flat_2d else global_vmax,
+                        ),
+                        is_2d=flat_2d,
+                    )
+                else:
+                    values = np.asarray(self.mat.getCol(start), dtype=np.float64)
+                    self._updateDensityLabel(len(values))
+                    grid, _ = self._build_structured_grid(
+                        2, scalar_values=values, scalar_name=quantity["name"], warp_2d=not flat_2d
+                    )
+                    if grid is None:
+                        self.status.setText("Graph does not form a complete grid.")
+                        return
+                    raw_bounds = self._pad_flat_axis_bounds(grid.bounds, is_2d=flat_2d)
+
+                display_scale = self._compute_display_scale(raw_bounds, is_2d=flat_2d)
+                scaled_bounds = self._scale_bounds(raw_bounds, display_scale)
+
+                actor = self.plotter.add_mesh(
                     grid,
                     scalars=quantity["name"],
                     cmap="viridis",
+                    clim=clim,
                     lighting=not flat_2d,
-                    opacity=0.85 if (has_query and not flat_2d) else 1.0, scalar_bar_args={"title": quantity["name"], "vertical": True, "position_x": .88, "position_y": .2, "width": .06, "height": .6, "color": "black" if flat_2d else "white", "title_font_size": 12, "label_font_size": 10,},)
-                
+                    opacity=0.85 if (has_query and not flat_2d) else 1.0,
+                    scalar_bar_args={
+                        "title": quantity["name"], "vertical": True,
+                        "position_x": 0.88, "position_y": 0.2,
+                        "width": 0.06, "height": 0.6,
+                        "color": "black" if flat_2d else "white",
+                        "title_font_size": 12, "label_font_size": 10,
+                    },
+                )
+                actor.SetScale(*display_scale)
+
                 if self.showContoursCheckBox.isChecked():
-                    self._add_contour_overlay(2, quantity, warp_2d=not flat_2d, has_existing_scalar_bar=True, monochrome_2d=True)
+                    self._add_contour_overlay(
+                        numInputs, quantity, warp_2d=not flat_2d,
+                        has_existing_scalar_bar=True, monochrome_2d=True,
+                        display_scale=display_scale,
+                        free_axes=free_axes, fixed_axes=fixed_axes,
+                    )
                 if self.showSourceCheckBox.isChecked():
-                    self._add_source_object_overlay(2)
-
-                if self._queriedPoint is not None: 
-                    self._drawQueryMarker(self._queriedPoint)
-
-                if flat_2d:
-                    self.plotter.show_grid(
-                        xtitle=metadata["input_names"][0],
-                        ytitle=metadata["input_names"][1],
-                        show_zaxis=False,
-                        color="black",
+                    self._add_source_object_overlay(
+                        numInputs, display_scale=display_scale,
+                        free_axes=free_axes, fixed_axes=fixed_axes,
                     )
-                else:
-                    self.plotter.show_grid(
-                        xtitle=metadata["input_names"][0],
-                        ytitle=metadata["input_names"][1],
-                        ztitle=quantity["name"],
+                if self._queriedPoint is not None:
+                    self._drawQueryMarker(
+                        self._queriedPoint, raw_bounds, display_scale,
+                        free_axes=free_axes, fixed_axes=fixed_axes,
                     )
-            elif numInputs == 3:
+
+                grid_kwargs = dict(
+                    xtitle=input_names[a0],
+                    ytitle=input_names[a1],
+                    ztitle=None if flat_2d else quantity["name"],
+                    is_2d=flat_2d,
+                    axes_ranges=raw_bounds,
+                    display_bounds=scaled_bounds,
+                )
+
+            elif eff_dim == 3:
                 self.is_3d_view = True
+                values = np.asarray(self.mat.getCol(start), dtype=np.float64)
                 sub_idx = self._get_subsample_indices(numInputs)
                 self._updateDensityLabel(len(sub_idx))
 
-                show_iso = self.showContoursCheckBox.isChecked()
-                x = np.asarray(self.mat.getCol(0), dtype=np.float64)[sub_idx]
-                y = np.asarray(self.mat.getCol(1), dtype=np.float64)[sub_idx]
-                z = np.asarray(self.mat.getCol(2), dtype=np.float64)[sub_idx]
-                pts = np.column_stack((x, y, z))
+                full_x = np.asarray(self.mat.getCol(0), dtype=np.float64)
+                full_y = np.asarray(self.mat.getCol(1), dtype=np.float64)
+                full_z = np.asarray(self.mat.getCol(2), dtype=np.float64)
+                raw_bounds = self._pad_flat_axis_bounds(
+                    (
+                        float(full_x.min()), float(full_x.max()),
+                        float(full_y.min()), float(full_y.max()),
+                        float(full_z.min()), float(full_z.max()),
+                    ),
+                    is_2d=False,
+                )
+                display_scale = self._compute_display_scale(raw_bounds, is_2d=False)
+                scaled_bounds = self._scale_bounds(raw_bounds, display_scale)
 
+                show_iso = self.showContoursCheckBox.isChecked()
+                pts = np.column_stack((full_x[sub_idx], full_y[sub_idx], full_z[sub_idx]))
                 cloud = pv.PolyData(pts)
                 cloud[quantity["name"]] = values[sub_idx]
-                self.plotter.add_mesh(
+                actor = self.plotter.add_mesh(
                     cloud,
                     scalars=quantity["name"],
                     cmap="viridis",
+                    clim=clim,
                     render_points_as_spheres=True,
                     point_size=5 if show_iso else 8,
                     opacity=0.2 if (show_iso or has_query) else 1.0,
@@ -3408,18 +4111,24 @@ class MainWindow(QMainWindow):
                         "title_font_size": 12, "label_font_size": 10,
                     },
                 )
+                actor.SetScale(*display_scale)
+
                 if show_iso:
-                    self._add_contour_overlay(3, quantity, has_existing_scalar_bar=True)
+                    self._add_contour_overlay(
+                        3, quantity, has_existing_scalar_bar=True, display_scale=display_scale
+                    )
                 if self.showSourceCheckBox.isChecked():
-                    self._add_source_object_overlay(3)
+                    self._add_source_object_overlay(3, display_scale=display_scale)
+                if self._queriedPoint is not None:
+                    self._drawQueryMarker(self._queriedPoint, raw_bounds, display_scale)
 
-                if self._queriedPoint is not None: 
-                    self._drawQueryMarker(self._queriedPoint)
-
-                self.plotter.show_grid(
-                    xtitle=metadata["input_names"][0],
-                    ytitle=metadata["input_names"][1],
-                    ztitle=metadata["input_names"][2],
+                grid_kwargs = dict(
+                    xtitle=input_names[0],
+                    ytitle=input_names[1],
+                    ztitle=input_names[2],
+                    is_2d=False,
+                    axes_ranges=raw_bounds,
+                    display_bounds=scaled_bounds,
                 )
             else:
                 self.status.setText("Scalar visualization supports up to 3 inputs.")
@@ -3431,108 +4140,261 @@ class MainWindow(QMainWindow):
                 self.status.setText("Invalid vector quantity dimensions.")
                 return
 
-            sub_idx = self._get_subsample_indices(numInputs)
+            if is_sliced and eff_dim == 1:
+                self.is_3d_view = False
+                a0 = free_axes[0]
+                slicer = [slice(None)] * numInputs
+                for ax, idx in fixed_axes.items():
+                    slicer[ax] = idx
+                x = self._gridAxes[a0]
+                comps_nd = [self._sliceTableGrid[..., start + i] for i in range(count)]
+                global_mag_all = np.sqrt(sum(c ** 2 for c in comps_nd))
+                global_max_mag = float(np.max(global_mag_all))
+                mag_line = np.sqrt(sum(c[tuple(slicer)] ** 2 for c in comps_nd))
+                self._updateDensityLabel(len(mag_line))
 
-            coordinates = [np.asarray(self.mat.getCol(axis), dtype=np.float64)[sub_idx] for axis in axes]
-            vectors = [np.asarray(self.mat.getCol(start + i), dtype=np.float64)[sub_idx] for i in range(count)]
-            if self.negateVectorCheckBox.isChecked():
-                vectors = [-v for v in vectors]
-
-            magnitude = np.sqrt(sum(component ** 2 for component in vectors))
-            valid = magnitude > 1e-12
-            if not np.any(valid):
-                self._updateDensityLabel(0)
-                self.status.setText(f"{quantity['name']} is zero across the entire domain.")
-                self.plotter.add_text(quantity["name"], position="upper_edge", font_size=10)
-                return
-
-            coordinates = [c[valid] for c in coordinates]
-            vectors = [v[valid] for v in vectors]
-            magnitude = magnitude[valid]
-            self._updateDensityLabel(len(magnitude))
-
-            self.is_3d_view = (count == 3)
-            drew_streamlines = (
-                self.showStreamlinesCheckBox.isChecked()
-                and numInputs == count
-                and self._add_vector_streamlines(count, start, self.negateVectorCheckBox.isChecked(), sub_idx)
-            )
-            if not drew_streamlines:
-                if count == 2:
-                    self.is_3d_view = False
-                    zeros = np.zeros_like(coordinates[0])
-                    pts = np.column_stack((coordinates[0], coordinates[1], zeros))
-                    vecs = np.column_stack((vectors[0], vectors[1], zeros))
-                else:
-                    self.is_3d_view = True
-                    pts = np.column_stack((coordinates[0], coordinates[1], coordinates[2]))
-                    vecs = np.column_stack((vectors[0], vectors[1], vectors[2]))
-
-                cloud = pv.PolyData(pts)
-                cloud["vectors"] = vecs
-                cloud["Magnitude"] = magnitude
-
-                ref_mag = np.percentile(magnitude, 95)
-                scale_factor = (0.15 / ref_mag) if ref_mag > 0 else 0.1
-                self._currentVectorScaleFactor = scale_factor
-                arrow_geom = pv.Arrow(
-                    tip_length=0.3, tip_radius=0.14, shaft_radius=0.06,
-                    tip_resolution=6, shaft_resolution=6,
+                pts = np.column_stack((x, mag_line, np.zeros_like(x)))
+                line = pv.lines_from_points(pts)
+                raw_bounds = self._pad_flat_axis_bounds(
+                    (float(x.min()), float(x.max()), 0.0, global_max_mag, 0.0, 0.0),
+                    is_2d=True,
                 )
-                arrows = cloud.glyph(orient="vectors", scale="Magnitude", factor=scale_factor, geom=arrow_geom)
+                display_scale = self._compute_display_scale(raw_bounds, is_2d=True)
+                scaled_bounds = self._scale_bounds(raw_bounds, display_scale)
 
-                self.plotter.add_mesh(
-                    arrows,
-                    scalars="Magnitude",
-                    cmap="viridis",
-                    lighting=False,
-                    opacity=0.25 if (has_query and count == 3) else 1.0,
-                    scalar_bar_args={
-                        "title": "Magnitude", "vertical": True,
-                        "position_x": 0.88, "position_y": 0.2,
-                        "width": 0.06, "height": 0.6, "color": "black" if count == 2 else "white",
-                        "title_font_size": 12, "label_font_size": 10,
-                    },
-                )
+                actor = self.plotter.add_mesh(line, color="#0d47a1", line_width=3)
+                actor.SetScale(*display_scale)
 
-            if self.showContoursCheckBox.isChecked():
-                contour_qty = self.contourScalarSelector.currentData()
-                if contour_qty is not None:
-                    self._add_contour_overlay(
-                        count, contour_qty, warp_2d=False, has_existing_scalar_bar=True, monochrome_2d=False
+                if self._queriedPoint is not None:
+                    self._drawQueryMarker(
+                        self._queriedPoint, raw_bounds, display_scale,
+                        free_axes=free_axes, fixed_axes=fixed_axes,
                     )
 
-            if self.showSourceCheckBox.isChecked():
-                self._add_source_object_overlay(count)
-
-            if self._queriedPoint is not None: 
-                self._drawQueryMarker(self._queriedPoint)
-
-            if count == 2:
-                self.plotter.show_grid(
-                    xtitle=metadata["input_names"][axes[0]],
-                    ytitle=metadata["input_names"][axes[1]],
-                    show_zaxis=False,
-                    color="black",
+                plot_title = f"|{quantity['name']}|  (" + ", ".join(
+                    f"{input_names[ax]}={self._gridAxes[ax][idx]:.4g}" for ax, idx in sorted(fixed_axes.items())
+                ) + ")"
+                grid_kwargs = dict(
+                    xtitle=input_names[a0],
+                    ytitle=f"|{quantity['name']}|",
+                    is_2d=True,
+                    axes_ranges=raw_bounds,
+                    display_bounds=scaled_bounds,
                 )
+
+            elif is_sliced and eff_dim == 2:
+                self.is_3d_view = False
+                a0, a1 = free_axes
+                u0, u1 = self._gridAxes[a0], self._gridAxes[a1]
+                nx, ny = len(u0), len(u1)
+                X, Y = np.meshgrid(u0, u1, indexing="ij")
+
+                slicer = [slice(None)] * numInputs
+                for ax, idx in fixed_axes.items():
+                    slicer[ax] = idx
+                axis_to_comp = {ax: i for i, ax in enumerate(axes)}
+                c0 = self._sliceTableGrid[..., start + axis_to_comp[a0]][tuple(slicer)] if a0 in axis_to_comp else np.zeros_like(X)
+                c1 = self._sliceTableGrid[..., start + axis_to_comp[a1]][tuple(slicer)] if a1 in axis_to_comp else np.zeros_like(X)
+                if self.negateVectorCheckBox.isChecked():
+                    c0, c1 = -c0, -c1
+
+                raw_bounds = self._pad_flat_axis_bounds(
+                    (float(u0.min()), float(u0.max()), float(u1.min()), float(u1.max()), 0.0, 0.0),
+                    is_2d=True,
+                )
+                display_scale = self._compute_display_scale(raw_bounds, is_2d=True)
+                scaled_bounds = self._scale_bounds(raw_bounds, display_scale)
+
+                global_comps = [np.asarray(self.mat.getCol(start + i), dtype=np.float64) for i in range(count)]
+                global_mag = np.sqrt(sum(c ** 2 for c in global_comps))
+                nz_global = global_mag[global_mag > 1e-12]
+                global_max_mag = float(np.max(nz_global)) if len(nz_global) else 1.0
+                ref_mag = float(np.percentile(nz_global, 95)) if len(nz_global) else 1.0
+
+                sub_idx = self._get_2d_subsample_indices(nx, ny)
+                x_s, y_s = X.ravel()[sub_idx], Y.ravel()[sub_idx]
+                vx_s, vy_s = c0.ravel()[sub_idx], c1.ravel()[sub_idx]
+                mag_s = np.hypot(vx_s, vy_s)
+                valid = mag_s > 1e-12
+
+                if np.any(valid):
+                    x_s, y_s, vx_s, vy_s, mag_s = x_s[valid], y_s[valid], vx_s[valid], vy_s[valid], mag_s[valid]
+                    self._updateDensityLabel(len(mag_s))
+                    zeros = np.zeros_like(x_s)
+                    sc = np.asarray(display_scale, dtype=np.float64)
+                    pts_scaled = np.column_stack((x_s, y_s, zeros)) * sc[None, :]
+                    vecs_s = np.column_stack((vx_s, vy_s, zeros))
+                    arrows = self._build_vector_glyphs(
+                        pts_scaled=pts_scaled,
+                        vecs=vecs_s,
+                        magnitude=mag_s,
+                        scaled_bounds=scaled_bounds,
+                        ref_mag=ref_mag,
+                        mag_label="In-plane Mag.",
+                        is_2d=True,
+                    )
+                    self.plotter.add_mesh(
+                        arrows, scalars="In-plane Mag.", cmap="viridis",
+                        clim=(0.0, global_max_mag), lighting=False,
+                        scalar_bar_args={
+                            "title": "In-plane Mag.", "vertical": True,
+                            "position_x": 0.88, "position_y": 0.2,
+                            "width": 0.06, "height": 0.6, "color": "black",
+                            "title_font_size": 12, "label_font_size": 10,
+                        },
+                    )
+                else:
+                    self._updateDensityLabel(0)
+                    self.status.setText(f"{quantity['name']} has zero in-plane component on this slice.")
+
+                if self.showContoursCheckBox.isChecked():
+                    contour_qty = self.contourScalarSelector.currentData()
+                    if contour_qty is not None:
+                        self._add_contour_overlay(
+                            numInputs, contour_qty, warp_2d=False,
+                            has_existing_scalar_bar=np.any(valid), monochrome_2d=False,
+                            display_scale=display_scale,
+                            free_axes=free_axes, fixed_axes=fixed_axes,
+                        )
+                if self.showSourceCheckBox.isChecked():
+                    self._add_source_object_overlay(
+                        numInputs, display_scale=display_scale,
+                        free_axes=free_axes, fixed_axes=fixed_axes,
+                    )
+                if self._queriedPoint is not None:
+                    self._drawQueryMarker(
+                        self._queriedPoint, raw_bounds, display_scale,
+                        free_axes=free_axes, fixed_axes=fixed_axes,
+                    )
+
+                grid_kwargs = dict(
+                    xtitle=input_names[a0],
+                    ytitle=input_names[a1],
+                    ztitle=None,
+                    is_2d=True,
+                    axes_ranges=raw_bounds,
+                    display_bounds=scaled_bounds,
+                )
+
             else:
-                self.plotter.show_grid(
-                    xtitle=metadata["input_names"][axes[0]],
-                    ytitle=metadata["input_names"][axes[1]],
-                    ztitle=metadata["input_names"][axes[2]],
+                full_coords = [np.asarray(self.mat.getCol(axis), dtype=np.float64) for axis in axes]
+                is_2d = (count == 2)
+                raw_bounds = self._pad_flat_axis_bounds(
+                    (
+                        float(full_coords[0].min()), float(full_coords[0].max()),
+                        float(full_coords[1].min()), float(full_coords[1].max()),
+                        0.0 if is_2d else float(full_coords[2].min()),
+                        0.0 if is_2d else float(full_coords[2].max()),
+                    ),
+                    is_2d=is_2d,
+                )
+                display_scale = self._compute_display_scale(raw_bounds, is_2d=is_2d)
+                scaled_bounds = self._scale_bounds(raw_bounds, display_scale)
+
+                sub_idx = self._get_subsample_indices(numInputs)
+                coordinates = [c[sub_idx] for c in full_coords]
+                vectors = [np.asarray(self.mat.getCol(start + i), dtype=np.float64)[sub_idx] for i in range(count)]
+                if self.negateVectorCheckBox.isChecked():
+                    vectors = [-v for v in vectors]
+
+                magnitude = np.sqrt(sum(component ** 2 for component in vectors))
+                valid = magnitude > 1e-12
+                if not np.any(valid):
+                    self._updateDensityLabel(0)
+                    self.status.setText(f"{quantity['name']} is zero across the entire domain.")
+                    self.plotter.add_text(quantity["name"], position="upper_edge", font_size=10)
+                    return
+
+                coordinates = [c[valid] for c in coordinates]
+                vectors = [v[valid] for v in vectors]
+                magnitude = magnitude[valid]
+                self._updateDensityLabel(len(magnitude))
+
+                self.is_3d_view = (count == 3)
+                drew_streamlines = (
+                    self.showStreamlinesCheckBox.isChecked()
+                    and numInputs == count
+                    and self._add_vector_streamlines(
+                        count, start, self.negateVectorCheckBox.isChecked(), sub_idx,
+                        display_scale=display_scale,
+                    )
+                )
+                if not drew_streamlines:
+                    if count == 2:
+                        zeros = np.zeros_like(coordinates[0])
+                        pts = np.column_stack((coordinates[0], coordinates[1], zeros))
+                        vecs = np.column_stack((vectors[0], vectors[1], zeros))
+                    else:
+                        pts = np.column_stack((coordinates[0], coordinates[1], coordinates[2]))
+                        vecs = np.column_stack((vectors[0], vectors[1], vectors[2]))
+
+                    sc = np.asarray(display_scale, dtype=np.float64)
+                    pts_scaled = pts * sc[None, :]
+                    ref_mag = float(np.percentile(magnitude, 95))
+                    arrows = self._build_vector_glyphs(
+                        pts_scaled=pts_scaled,
+                        vecs=vecs,
+                        magnitude=magnitude,
+                        scaled_bounds=scaled_bounds,
+                        ref_mag=ref_mag,
+                        mag_label="Magnitude",
+                        is_2d=is_2d,
+                    )
+
+                    self.plotter.add_mesh(
+                        arrows, scalars="Magnitude", cmap="viridis", lighting=False,
+                        opacity=0.25 if (has_query and count == 3) else 1.0,
+                        scalar_bar_args={
+                            "title": "Magnitude", "vertical": True,
+                            "position_x": 0.88, "position_y": 0.2,
+                            "width": 0.06, "height": 0.6,
+                            "color": "black" if count == 2 else "white",
+                            "title_font_size": 12, "label_font_size": 10,
+                        },
+                    )
+
+                if self.showContoursCheckBox.isChecked():
+                    contour_qty = self.contourScalarSelector.currentData()
+                    if contour_qty is not None:
+                        self._add_contour_overlay(
+                            count, contour_qty, warp_2d=False,
+                            has_existing_scalar_bar=True, monochrome_2d=False,
+                            display_scale=display_scale,
+                        )
+                if self.showSourceCheckBox.isChecked():
+                    self._add_source_object_overlay(count, display_scale=display_scale)
+                if self._queriedPoint is not None:
+                    self._drawQueryMarker(self._queriedPoint, raw_bounds, display_scale)
+
+                grid_kwargs = dict(
+                    xtitle=input_names[axes[0]],
+                    ytitle=input_names[axes[1]],
+                    ztitle=None if is_2d else input_names[axes[2]],
+                    is_2d=is_2d,
+                    axes_ranges=raw_bounds,
+                    display_bounds=scaled_bounds,
                 )
         else:
             self.status.setText(f"Unknown quantity type: {quantity['type']}")
             return
 
-        self.plotter.add_text(quantity["name"], position="upper_edge", font_size=10)
-
-        if preserve_camera and saved_cam is not None and self._last_view_is_3d == self.is_3d_view:
+        use_saved_cam = (
+            preserve_camera
+            and saved_cam is not None
+            and self._last_view_is_3d == self.is_3d_view
+        )
+        if use_saved_cam:
             self.plotter.camera_position = saved_cam
         else:
-            self.resetOutputView()
+            self._configure_view_mode()
+
+        self._apply_axis_grid(**grid_kwargs)
+        self.plotter.add_text(plot_title, position="upper_edge", font_size=10)
+
+        if not use_saved_cam:
+            self.plotter.reset_camera()
+            self.plotter.camera.zoom(0.75)
         self._last_view_is_3d = self.is_3d_view
-        
 
 app = QApplication.instance() or QApplication(sys.argv)
 app.setWindowIcon(QIcon(str(get_resource_path("pinn.ico"))))
